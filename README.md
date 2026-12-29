@@ -39,6 +39,17 @@ The program was tested with a Dream Router 7 on UniFi OS 6.0.19. It reads the Un
 
 The setup tests the router and the bar before it saves the settings. To change one setting later, run the setup again and press Enter to keep each saved value.
 
+## Faster updates with SNMP (optional)
+
+Without SNMP, the program reads the rates from the UniFi API. The API can give new rates only every 30 seconds.
+With SNMP, the program reads the byte counters of the internet port, which change every 5 seconds.
+
+1. In UniFi Network, search the settings for **SNMP**. Turn on version 3 only. Versions 1 and 2c do not use encryption.
+2. Set a user name and a password.
+3. Run the setup again and type the SNMP user name and password.
+
+The program still needs the API key, because it asks UniFi which port is the internet port.
+
 ## Commands
 
 | Command | Function |
@@ -69,7 +80,7 @@ To read the log, run `journalctl --user -u busybar-network`.
 | The display shows `--` | The router does not answer or refuses the key. Read the log. |
 | The display is empty | The bar does not answer, or the program does not run. The bar removes the rates after 15 seconds without an update. |
 | `status=403` in the log | The bar refuses the access key. Run the setup again. |
-| The numbers change slowly | The program asks the router every 2 seconds, but the router decides when it has new rates. In tests, this was between 5 and 30 seconds. |
+| The numbers change slowly | The router decides when it has new rates. In tests, the API gave them every 5 to 30 seconds. Use SNMP for faster updates. |
 
 The graph adds one column for each new pair of rates, so its time range also changes: from approximately 2.5 minutes to 15 minutes.
 
