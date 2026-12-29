@@ -1,20 +1,96 @@
 # busybar-network
 
-This app shows the live internet download and upload rates on a BUSY Bar.
-It reads the WAN rates from the UniFi router and draws them on the front display every 2 seconds.
-The graph shows the download rate for approximately the last 2.5 minutes. The highest rate in view has the full height.
-The units are Kb, Mb and Gb for each second (bits, not bytes). Each number uses the unit that shows the most detail.
-It uses only the Python standard library.
+Live internet speed from a UniFi router on a [BUSY Bar](https://busy.app).
 
-- Clone this repository to `~/devel/busybar-network`. The service file uses this path.
-- Set up: `python3 busybar_network.py setup`
-- Print the rates only: `python3 busybar_network.py watch`
-- Install the service: `ln -s ~/devel/busybar-network/busybar-network.service ~/.config/systemd/user/`, then `systemctl --user daemon-reload`
-- Start at boot: `systemctl --user enable --now busybar-network`
-- Stop: `systemctl --user stop busybar-network`
-- Logs: `journalctl --user -u busybar-network`
-- Tests: `python3 -m unittest`
+![A BUSY Bar display with 87.4 Mb down, 612 Kb up, and a graph of the download rate](docs/display.png)
 
-The keys are in `~/.config/busybar-network/config.json`, which only the owner can read.
-An active BUSY timer has a higher priority than this app and keeps the display.
-If the router does not answer, the display shows `--`. If the app stops, the display clears.
+- The numbers are the current download and upload rates of your internet connection. They are not speed test results.
+- Each number selects its own unit: Kb, Mb or Gb for each second (bits, not bytes).
+- The graph shows the recent download rates, with the newest at the right. The highest rate in view has the full height.
+- An active BUSY timer keeps the display. The rates come back when the timer ends.
+
+The program runs on a computer in your network. It reads the router and sends the display to the bar. It does not use a cloud service.
+
+## Requirements
+
+- A UniFi router with UniFi OS and the Network application. It must accept a local API key.
+- A BUSY Bar that the computer can reach on the network.
+- [Go](https://go.dev/dl/) 1.26 or later to build the program. Go 1.21 or later can download the correct version automatically.
+- Linux with systemd, if you want to use the service file.
+
+The program was tested with a Dream Router 7 on UniFi OS 6.0.19. It reads the UniFi site with the name `default`.
+
+## Installation
+
+1. Install the program in `~/go/bin`:
+
+   ```sh
+   go install github.com/rswanson/busybar-network@latest
+   ```
+
+2. In UniFi Network, open **Settings**, find **Integrations**, and create an API key. UniFi shows the key only one time.
+3. On the bar, open **SETTINGS > Wi-Fi**. Turn on the HTTP API, set an access key, and find the IP address.
+4. Give the bar a fixed IP address in UniFi, so that the address does not change.
+5. Run the setup:
+
+   ```sh
+   ~/go/bin/busybar-network setup
+   ```
+
+The setup tests the router and the bar before it saves the settings. To change one setting later, run the setup again and press Enter to keep each saved value.
+
+## Commands
+
+| Command | Function |
+| --- | --- |
+| `busybar-network setup` | Ask for the addresses and keys, test them, and save them |
+| `busybar-network watch` | Print the router rates and do not use the bar |
+| `busybar-network run` | Send the rates to the bar until you stop the program |
+
+## Run as a service
+
+The service file is for systemd and expects the program in `~/go/bin`. In a clone of this repository, run:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp busybar-network.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now busybar-network
+```
+
+A user service stops when you log out. To keep it on and start it at boot, run `loginctl enable-linger`.
+
+To read the log, run `journalctl --user -u busybar-network`.
+
+## Troubleshooting
+
+| Symptom | Cause and solution |
+| --- | --- |
+| The display shows `--` | The router does not answer or refuses the key. Read the log. |
+| The display is empty | The bar does not answer, or the program does not run. The bar removes the rates after 15 seconds without an update. |
+| `status=403` in the log | The bar refuses the access key. Run the setup again. |
+| The numbers change slowly | The program asks the router every 2 seconds, but the router decides when it has new rates. In tests, this was between 5 and 30 seconds. |
+
+The graph adds one column for each new pair of rates, so its time range also changes: from approximately 2.5 minutes to 15 minutes.
+
+## Security
+
+- The keys are in `~/.config/busybar-network/config.json`. Only your user can read this file.
+- The UniFi API key gives access to your router. Keep it as safe as a password.
+- UniFi routers have a self-signed certificate, so the program does not verify it. Use the program only in a network that you trust.
+- The connection to the bar is HTTP without encryption, because the bar has no HTTPS.
+
+## Development
+
+```sh
+go vet ./...
+go test ./...
+```
+
+The tests do not need a router or a bar. To see the display without a bar, use the [BUSY Bar Emulator](https://github.com/busy-app/busybar-emulator).
+
+This project uses [busylib-go](https://github.com/lxdb/busylib-go) for the bar and [unpoller/unifi](https://github.com/unpoller/unifi) for the router. It is not an official product of BUSY or Ubiquiti.
+
+## License
+
+[MIT](LICENSE)
