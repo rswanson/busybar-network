@@ -7,14 +7,20 @@ Live internet speed from a UniFi router on a [BUSY Bar](https://busy.app).
 - The numbers are the current download and upload rates of your internet connection. They are not speed test results.
 - Each number selects its own unit: Kb, Mb or Gb for each second (bits, not bytes).
 - The graph shows the recent download rates, with the newest at the right. The highest rate in view has the full height.
+- The rates are an app in the **Apps** list of the bar. You select on the bar when to show them, and other apps stay available.
 - An active BUSY timer keeps the display. The rates come back when the timer ends.
 
-The program runs on a computer in your network. It reads the router and sends the display to the bar. It does not use a cloud service.
+There are two parts:
+
+- A small app on the bar. It is in the program, and the setup installs it.
+- A program on a computer in your network. It reads the router and sends the display to the bar, but only while the app is open.
+
+The bar cannot read the router itself, so the computer must stay on. The bar does not store the router keys and does not connect to the computer. The program does not use a cloud service.
 
 ## Requirements
 
 - A UniFi router with UniFi OS and the Network application. It must accept a local API key.
-- A BUSY Bar that the computer can reach on the network.
+- A BUSY Bar that the computer can reach on the network. The app was tested with firmware 1.6.2.
 - [Go](https://go.dev/dl/) 1.26 or later to build the program. Go 1.21 or later can download the correct version automatically.
 - Linux with systemd, if you want to use the service file.
 
@@ -37,7 +43,10 @@ The program was tested with a Dream Router 7 on UniFi OS 6.0.19. It reads the Un
    ~/go/bin/busybar-network setup
    ```
 
-The setup tests the router and the bar before it saves the settings. To change one setting later, run the setup again and press Enter to keep each saved value.
+6. Start the program with `busybar-network run`, or [as a service](#run-as-a-service).
+7. On the bar, set the mode selector to **Apps**, select **Network speed**, and select **Start**. Press **Back** to close the app.
+
+The setup tests the router and installs the app on the bar before it saves the settings. To change one setting later, run the setup again and press Enter to keep each saved value.
 
 ## Faster updates with SNMP (optional)
 
@@ -54,9 +63,10 @@ The program still needs the API key, because it asks UniFi which port is the int
 
 | Command | Function |
 | --- | --- |
-| `busybar-network setup` | Ask for the addresses and keys, test them, and save them |
+| `busybar-network setup` | Ask for the addresses and keys, test them, save them, and install the app on the bar |
+| `busybar-network install` | Install or update the app on the bar |
 | `busybar-network watch` | Print the router rates and do not use the bar |
-| `busybar-network run` | Send the rates to the bar until you stop the program |
+| `busybar-network run` | Send the rates to the app on the bar until you stop the program |
 
 ## Run as a service
 
@@ -73,12 +83,16 @@ A user service stops when you log out. To keep it on and start it at boot, run `
 
 To read the log, run `journalctl --user -u busybar-network`.
 
+## Update from a version without the app
+
+Run `go install github.com/rswanson/busybar-network@latest` and `busybar-network install`, then restart the service.
+
 ## Troubleshooting
 
 | Symptom | Cause and solution |
 | --- | --- |
 | The display shows `--` | The router does not answer or refuses the key. Read the log. |
-| The display is empty | The bar does not answer, or the program does not run. The bar removes the rates after 15 seconds without an update. |
+| The app shows `Waiting...` | The program does not run or cannot reach the bar. Read the log. The bar removes the rates after 15 seconds without an update. |
 | `status=403` in the log | The bar refuses the access key. Run the setup again. |
 | The numbers change slowly | The router decides when it has new rates. In tests, the API gave them every 5 to 30 seconds. Use SNMP for faster updates. |
 

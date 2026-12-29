@@ -25,17 +25,20 @@ const (
 	apiInterval = 2 * time.Second // time between requests to the UniFi API
 	// The router changes the counters every 5 seconds. The time of a change is only known to this precision.
 	snmpInterval = time.Second
-	redraw       = 5 * time.Second // time between draw requests if the rates do not change
-	timeout      = 5 * time.Second // limit for each HTTP request
+	// redraw is the time between draw requests if the rates do not change. An alert of another
+	// program removes the rates from the bar, so this is also the longest wait after an alert.
+	redraw  = 2 * time.Second
+	timeout = 5 * time.Second // limit for each HTTP request
 
 	defaultRouter = "192.168.1.1" // the UniFi default
 	site          = "default"
 
 	usage = `Usage: busybar-network <command>
 
-  setup   ask for the addresses and keys, test them, save them
-  watch   print the router rates and do not use the bar
-  run     send the rates to the bar until stopped
+  setup    ask for the addresses and keys, test them, save them, install the app on the bar
+  install  install or update the app on the bar
+  watch    print the router rates and do not use the bar
+  run      send the rates to the app on the bar until stopped
 `
 )
 
@@ -67,6 +70,8 @@ func main() {
 	switch os.Args[1] {
 	case "setup":
 		err = setup(ctx, path)
+	case "install":
+		err = install(ctx, path)
 	case "watch":
 		err = watch(ctx, path)
 	case "run":
@@ -177,9 +182,8 @@ func newBar(c config) (*busylib.Client, error) {
 
 func draw(ctx context.Context, bar *busylib.Client, current *rates, history []*rates) error {
 	err := bar.Display().Draw(ctx, buildFrame(current, history))
-	var apiError *busylib.APIError
-	if errors.As(err, &apiError) && apiError.StatusCode == http.StatusConflict {
-		return nil // a BUSY timer has the display
+	if hasStatus(err, http.StatusConflict) {
+		return nil // a BUSY timer or an alert has the display
 	}
 	return err
 }
@@ -204,7 +208,7 @@ func setup(ctx context.Context, path string) error {
 	fmt.Printf("Router OK: %.2f Mbps down, %.2f Mbps up\n", current.down, current.up)
 	bar, err := newBar(c)
 	if err == nil {
-		err = draw(ctx, bar, current, nil)
+		err = installApp(ctx, bar)
 	}
 	if err != nil {
 		return fmt.Errorf("the bar test failed, nothing was saved: %w", err)
@@ -212,7 +216,23 @@ func setup(ctx context.Context, path string) error {
 	if err := saveConfig(path, c); err != nil {
 		return err
 	}
-	fmt.Println("Bar OK. Saved to", path)
+	fmt.Println("Bar OK, app installed. Saved to", path)
+	return nil
+}
+
+func install(ctx context.Context, path string) error {
+	c, err := loadConfig(path)
+	if err != nil {
+		return err
+	}
+	bar, err := newBar(c)
+	if err != nil {
+		return err
+	}
+	if err := installApp(ctx, bar); err != nil {
+		return err
+	}
+	fmt.Println("App installed. Open Apps > Network speed on the bar.")
 	return nil
 }
 
@@ -308,7 +328,8 @@ func run(ctx context.Context, path string) error {
 	return loop(ctx, read, interval, bar)
 }
 
-// loop updates the bar until ctx ends, then clears the bar.
+// loop reads the rates until ctx ends. It uses the display only while the user has the app open on
+// the bar. The history also grows while the app is closed, so the graph is complete at the start.
 func loop(ctx context.Context, read func() (*rates, error), interval time.Duration, bar *busylib.Client) error {
 	failed := map[string]bool{}
 	// report logs a problem one time when it starts and one time when it ends.
@@ -334,18 +355,18 @@ func loop(ctx context.Context, read func() (*rates, error), interval time.Durati
 			drawn = time.Time{}
 		}
 		if time.Since(drawn) >= redraw {
-			err := draw(ctx, bar, current, history)
+			turn, err := takeTurn(ctx, bar)
+			if turn {
+				err = draw(ctx, bar, current, history)
+				drawn = time.Now()
+			}
 			if ctx.Err() == nil {
 				report("bar", err)
 			}
-			drawn = time.Now()
 		}
 		select {
 		case <-ctx.Done():
-			clearCtx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-			report("bar", bar.Display().Clear(clearCtx, appName))
-			return nil
+			return nil // the bar removes the rates after the expiry time
 		case <-ticker.C:
 		}
 	}
