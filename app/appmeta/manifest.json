@@ -1,0 +1,9 @@
+{
+    "format_version": 1,
+    "id": "app.rswanson.network_speed",
+    "name": "Network speed",
+    "version": "1.0.0",
+    "api_version": "27.12.0",
+    "description": "Live internet speed from a UniFi router",
+    "author": "rswanson"
+}

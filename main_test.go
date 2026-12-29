@@ -1,10 +1,13 @@
 package main
 
 import (
+	"archive/tar"
 	"bufio"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -93,6 +96,7 @@ func TestFrameIsValidAndExpires(t *testing.T) {
 		var elements []struct {
 			ID      string `json:"id"`
 			Timeout int    `json:"timeout"`
+			Z       int    `json:"z_index"`
 		}
 		if err := json.Unmarshal(data, &elements); err != nil {
 			t.Fatal(err)
@@ -103,6 +107,10 @@ func TestFrameIsValidAndExpires(t *testing.T) {
 				t.Errorf("element %+v has a repeated ID or no expiry", e)
 			}
 			ids[e.ID] = true
+			// The bar can hide an element that is on the same layer as the background.
+			if e.ID != "background" && e.Z <= backgroundLayer {
+				t.Errorf("element %+v is not above the background", e)
+			}
 		}
 	}
 }
@@ -218,14 +226,27 @@ func TestSetupAnswers(t *testing.T) {
 
 type barRequest struct{ method, target, key, body string }
 
-func fakeBar(t *testing.T, status int) (*busylib.Client, chan barRequest) {
+// fakeBar answers draw requests with status. open tells if the script of the app runs on the bar.
+func fakeBar(t *testing.T, status int, open bool) (*busylib.Client, chan barRequest) {
 	t.Helper()
 	requests := make(chan barRequest, 100)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/apps/running" {
+			// The bar gives the same answer on the start page of the app, without the script.
+			json.NewEncoder(w).Encode(map[string]string{"app_id": appID})
+			return
+		}
+		if r.Method == http.MethodDelete {
+			if !open || !strings.Contains(string(body), `["waiting"]`) || !strings.Contains(string(body), appID) {
+				w.WriteHeader(http.StatusBadRequest)
+			}
+			io.WriteString(w, `{}`)
+			return
+		}
 		requests <- barRequest{r.Method, r.URL.String(), r.Header.Get("X-API-Token"), string(body)}
 		w.WriteHeader(status)
-		io.WriteString(w, `{"result":"OK"}`)
+		io.WriteString(w, `{"result":"OK","install_key":4000000000}`)
 	}))
 	t.Cleanup(server.Close)
 	bar, err := newBar(config{Bar: server.URL, BarKey: "1234"})
@@ -236,18 +257,18 @@ func fakeBar(t *testing.T, status int) (*busylib.Client, chan barRequest) {
 }
 
 func TestDrawErrors(t *testing.T) {
-	bar, _ := fakeBar(t, http.StatusConflict)
+	bar, _ := fakeBar(t, http.StatusConflict, true)
 	if err := draw(t.Context(), bar, nil, nil); err != nil {
 		t.Errorf("a BUSY timer must not be an error, got %v", err)
 	}
-	bar, _ = fakeBar(t, http.StatusForbidden)
+	bar, _ = fakeBar(t, http.StatusForbidden, true)
 	if err := draw(t.Context(), bar, nil, nil); err == nil {
 		t.Error("a refused key must be an error")
 	}
 }
 
 func TestLoopDrawsNewRatesAtOnceAndDoesNotRepeatThem(t *testing.T) {
-	bar, requests := fakeBar(t, http.StatusOK)
+	bar, requests := fakeBar(t, http.StatusOK, true)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	reads := make(chan struct{}, 1000)
@@ -265,8 +286,8 @@ func TestLoopDrawsNewRatesAtOnceAndDoesNotRepeatThem(t *testing.T) {
 	}
 }
 
-func TestLoopShowsNoDataAndClearsAtTheEnd(t *testing.T) {
-	bar, requests := fakeBar(t, http.StatusOK)
+func TestLoopShowsNoDataAndStops(t *testing.T) {
+	bar, requests := fakeBar(t, http.StatusOK, true)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
@@ -285,8 +306,62 @@ func TestLoopShowsNoDataAndClearsAtTheEnd(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the loop did not stop")
 	}
-	last := <-requests
-	if last.method != http.MethodDelete || last.target != "/api/display/draw?application_name=network-speed" {
-		t.Errorf("last request: %+v", last)
+}
+
+// After Back, the bar shows the start page of the app and still reports the app as running.
+func TestLoopDoesNotDrawOverTheStartPage(t *testing.T) {
+	bar, requests := fakeBar(t, http.StatusOK, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	n := 0
+	err := loop(ctx, func() (*rates, error) {
+		if n++; n == 20 {
+			cancel()
+		}
+		return &rates{down: float64(n)}, nil
+	}, time.Millisecond, bar)
+	if err != nil || len(requests) != 0 {
+		t.Errorf("%d draw requests, error %v", len(requests), err)
+	}
+}
+
+func TestInstallApp(t *testing.T) {
+	bar, requests := fakeBar(t, http.StatusOK, true)
+	if err := installApp(t.Context(), bar); err != nil {
+		t.Fatal(err)
+	}
+	if quit := <-requests; quit.target != "/api/apps/quit" {
+		t.Errorf("the open app must be closed first, got %s", quit.target)
+	}
+	stage, install := <-requests, <-requests
+	if stage.target != "/api/apps/stage" || install.target != "/api/apps/install?install_key=4000000000" {
+		t.Errorf("got %s, then %s", stage.target, install.target)
+	}
+	unzipped, err := gzip.NewReader(strings.NewReader(stage.body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	archive := tar.NewReader(unzipped)
+	for {
+		header, err := archive.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(archive)
+		files[header.Name] = string(data)
+	}
+	var manifest struct{ ID string }
+	if err := json.Unmarshal([]byte(files[appID+"/appmeta/manifest.json"]), &manifest); err != nil || manifest.ID != appID {
+		t.Errorf("manifest ID %q, %v", manifest.ID, err)
+	}
+	// The script and the Go program must agree on these values.
+	for _, want := range []string{`"` + appID + `"`, `"waiting"`, fmt.Sprintf("priority: %d,", priority)} {
+		if !strings.Contains(files[appID+"/scripts/main.js"], want) {
+			t.Errorf("main.js does not contain %s", want)
+		}
 	}
 }

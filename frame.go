@@ -8,11 +8,11 @@ import (
 )
 
 const (
-	appName = "network-speed"
 	// expiry is the time in seconds after which the bar removes the display if the app stops.
 	expiry = 15
-	// The built-in bar apps have priority 10 and an active BUSY timer has priority 90.
-	priority = 20
+	// The script of the app uses the same priority. A higher value is free for short alerts of
+	// other programs. A BUSY timer always has the display.
+	priority = 60
 
 	colorDown     = "#40C8FFFF"
 	colorUp       = "#FFA030FF"
@@ -23,7 +23,12 @@ const (
 	// from the router, which gives them every 5 to 30 seconds.
 	graphX        = 41
 	graphWidth    = 31
+	displayWidth  = 72
 	displayHeight = 16
+	// The black background hides the text of the script. It needs its own layer, because the bar
+	// does not keep the order of the elements in one layer.
+	backgroundLayer = 100
+	layer           = 101
 	// graphMinScale is the lowest rate in Mbps that can fill the graph, so that idle traffic stays low.
 	graphMinScale = 1.0
 )
@@ -48,9 +53,9 @@ func formatRate(mbps float64) (value, unit string) {
 }
 
 func base(id string, x, y int, align busylib.DisplayAlign) busylib.BaseDisplayElement {
-	timeout := expiry
+	timeout, layer := expiry, layer
 	return busylib.BaseDisplayElement{
-		ID: id, X: &x, Y: &y, Align: align, Timeout: &timeout, Display: busylib.DisplayFront,
+		ID: id, X: &x, Y: &y, Align: align, Timeout: &timeout, ZIndex: &layer, Display: busylib.DisplayFront,
 	}
 }
 
@@ -110,7 +115,10 @@ func graph(history []*rates) []busylib.DisplayElement {
 
 // buildFrame returns the draw request for the front display. current is nil if there is no data.
 func buildFrame(current *rates, history []*rates) busylib.DisplayElements {
-	elements := graph(history)
+	background := box("background", 0, 0, displayWidth, displayHeight, "#000000FF").(busylib.RectangleElement)
+	z := backgroundLayer
+	background.ZIndex = &z
+	elements := append([]busylib.DisplayElement{background}, graph(history)...)
 	row := func(name string, y int, color string, up bool) {
 		value, unit := "--", "Mb"
 		switch {
@@ -129,5 +137,5 @@ func buildFrame(current *rates, history []*rates) busylib.DisplayElements {
 	}
 	row("down", 0, colorDown, false)
 	row("up", 8, colorUp, true)
-	return busylib.DisplayElements{ApplicationName: appName, Priority: priority, Elements: elements}
+	return busylib.DisplayElements{ApplicationName: appID, Priority: priority, Elements: elements}
 }
