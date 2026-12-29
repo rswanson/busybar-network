@@ -43,7 +43,7 @@ func TestWanRates(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := wanRates(sites)
-	if want := (rates{down: 100, up: 1}); err != nil || got != want {
+	if want := (rates{down: 100, up: 1}); err != nil || *got != want {
 		t.Errorf("got %v, %v; want %v", got, err, want)
 	}
 	if _, err := wanRates(nil); err == nil {
@@ -136,19 +136,39 @@ func TestGraph(t *testing.T) {
 	}
 }
 
-func TestRecord(t *testing.T) {
-	var history []*rates
-	for _, r := range []*rates{{down: 1}, {down: 1}, nil, nil, {down: 1}} {
-		history = record(history, r)
+func TestCounter(t *testing.T) {
+	start := time.Now()
+	var c counter
+	for _, step := range []struct {
+		seconds float64
+		in, out uint64
+		want    *rates
+	}{
+		{0, 1000, 1000, nil},                                // only one value is known
+		{0.5, 1000, 1000, nil},                              // no change
+		{5, 6_251_000, 63_500, &rates{down: 10, up: 0.1}},   // 6.25 MB in 5 s
+		{5.5, 6_251_000, 63_500, &rates{down: 10, up: 0.1}}, // the last rates stay
+		{6, 10, 10, nil},                                    // the router restarted
+		{7, 125_010, 10, &rates{down: 1}},
+	} {
+		got := c.add(start.Add(time.Duration(step.seconds*float64(time.Second))), step.in, step.out)
+		if !same(got, step.want) {
+			t.Errorf("after %v s: got %v, want %v", step.seconds, got, step.want)
+		}
 	}
-	if len(history) != 3 {
-		t.Errorf("repeated values must not add columns, got %d", len(history))
+}
+
+func TestGatewayUplink(t *testing.T) {
+	var devices []device
+	body := `[{"type":"usw","uplink":{"name":"port1"}},{"type":"udm","uplink":{"name":"eth3"}}]`
+	if err := json.Unmarshal([]byte(body), &devices); err != nil {
+		t.Fatal(err)
 	}
-	for i := range 100 {
-		history = record(history, &rates{down: float64(i)})
+	if got, err := gatewayUplink(devices); err != nil || got != "eth3" {
+		t.Errorf("got %q, %v", got, err)
 	}
-	if len(history) != graphWidth || history[graphWidth-1].down != 99 {
-		t.Errorf("history must keep the newest %d values", graphWidth)
+	if _, err := gatewayUplink(devices[:1]); err == nil {
+		t.Error("no gateway must be an error")
 	}
 }
 
@@ -179,16 +199,20 @@ func TestSetupAnswers(t *testing.T) {
 		}, saved)
 	}
 	saved := config{Router: "r", RouterKey: "k", Bar: "b"}
-	got, err := ask("\n\n", []string{"", "1234"}, saved)
+	got, err := ask("\n\n\n", []string{"", "", "1234"}, saved)
 	if want := (config{Router: "r", RouterKey: "k", Bar: "b", BarKey: "1234"}); err != nil || got != want {
 		t.Errorf("an empty answer must keep the saved value, got %+v, %v", got, err)
 	}
-	got, err = ask("\nbar\n", []string{"key", ""}, config{})
-	if want := (config{Router: defaultRouter, RouterKey: "key", Bar: "bar"}); err != nil || got != want {
+	got, err = ask("\nuser\nbar\n", []string{"key", "password", ""}, config{})
+	want := config{Router: defaultRouter, RouterKey: "key", SNMPUser: "user", SNMPPassword: "password", Bar: "bar"}
+	if err != nil || got != want {
 		t.Errorf("first setup: got %+v, %v", got, err)
 	}
-	if _, err = ask("\nbar\n", []string{"", ""}, config{}); err == nil {
+	if _, err = ask("\n\nbar\n", []string{"", "", ""}, config{}); err == nil {
 		t.Error("an empty UniFi key must be an error")
+	}
+	if _, err = ask("\nuser\nbar\n", []string{"key", "", ""}, config{}); err == nil {
+		t.Error("an SNMP user without a password must be an error")
 	}
 }
 
@@ -222,12 +246,31 @@ func TestDrawErrors(t *testing.T) {
 	}
 }
 
+func TestLoopDrawsNewRatesAtOnceAndDoesNotRepeatThem(t *testing.T) {
+	bar, requests := fakeBar(t, http.StatusOK)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reads := make(chan struct{}, 1000)
+	n := 0
+	go loop(ctx, func() (*rates, error) {
+		n++
+		reads <- struct{}{}
+		return &rates{down: float64(10 + n/50)}, nil // a new rate after 50 reads
+	}, time.Millisecond, bar)
+	for range 80 {
+		<-reads
+	}
+	if got := len(requests); got != 2 {
+		t.Errorf("got %d draw requests for 2 different rates", got)
+	}
+}
+
 func TestLoopShowsNoDataAndClearsAtTheEnd(t *testing.T) {
 	bar, requests := fakeBar(t, http.StatusOK)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- loop(ctx, func() (rates, error) { return rates{}, errors.New("no router") }, bar)
+		done <- loop(ctx, func() (*rates, error) { return nil, errors.New("no router") }, time.Millisecond, bar)
 	}()
 	first := <-requests
 	if first.method != http.MethodPost || first.key != "1234" || !strings.Contains(first.body, `"--"`) {

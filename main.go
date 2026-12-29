@@ -22,10 +22,14 @@ import (
 )
 
 const (
-	interval = 2 * time.Second // time between updates
-	timeout  = 5 * time.Second // limit for each HTTP request
+	apiInterval = 2 * time.Second // time between requests to the UniFi API
+	// The router changes the counters every 5 seconds. The time of a change is only known to this precision.
+	snmpInterval = time.Second
+	redraw       = 5 * time.Second // time between draw requests if the rates do not change
+	timeout      = 5 * time.Second // limit for each HTTP request
 
 	defaultRouter = "192.168.1.1" // the UniFi default
+	site          = "default"
 
 	usage = `Usage: busybar-network <command>
 
@@ -38,8 +42,11 @@ const (
 type config struct {
 	Router    string `json:"router"`
 	RouterKey string `json:"router_key"`
-	Bar       string `json:"bar"`
-	BarKey    string `json:"bar_key"`
+	// SNMP is optional.
+	SNMPUser     string `json:"snmp_user,omitempty"`
+	SNMPPassword string `json:"snmp_password,omitempty"`
+	Bar          string `json:"bar"`
+	BarKey       string `json:"bar_key"`
 }
 
 func main() {
@@ -106,42 +113,56 @@ func saveConfig(path string, c config) error {
 	return os.Rename(file.Name(), path)
 }
 
-// routerReader returns a function that reads the WAN rates. It connects on the first call and
-// tries again on the next call after a failure, so the app can start before the router.
-func routerReader(c config) func() (rates, error) {
+// rateReader returns a function that reads the WAN rates, and the time to wait between two calls.
+func rateReader(c config) (func() (*rates, error), time.Duration) {
+	if c.SNMPUser != "" {
+		return snmpReader(c), snmpInterval
+	}
+	return apiReader(c), apiInterval
+}
+
+func connectUniFi(c config) (*unifi.Unifi, error) {
+	// The router has a self-signed certificate, so VerifySSL stays off.
+	router, err := unifi.NewUnifi(&unifi.Config{URL: "https://" + c.Router, APIKey: c.RouterKey, Timeout: timeout})
+	if err != nil {
+		return nil, fmt.Errorf("UniFi API: %w", err)
+	}
+	return router, nil
+}
+
+// apiReader returns a function that reads the WAN rates with the UniFi API. It connects on the first
+// call and tries again on the next call after a failure, so the app can start before the router.
+func apiReader(c config) func() (*rates, error) {
 	var router *unifi.Unifi
-	return func() (rates, error) {
+	return func() (*rates, error) {
 		if router == nil {
-			// The router has a self-signed certificate, so VerifySSL stays off.
-			connected, err := unifi.NewUnifi(&unifi.Config{
-				URL: "https://" + c.Router, APIKey: c.RouterKey, Timeout: timeout,
-			})
+			connected, err := connectUniFi(c)
 			if err != nil {
-				return rates{}, err
+				return nil, err
 			}
 			router = connected
 		}
 		sites, err := router.GetSites()
 		if err != nil {
-			return rates{}, err
+			return nil, err
 		}
 		return wanRates(sites)
 	}
 }
 
 // wanRates returns the rates of the default site. The router reports bytes for each second.
-func wanRates(sites []*unifi.Site) (rates, error) {
-	for _, site := range sites {
-		if site.Name != "default" {
+func wanRates(sites []*unifi.Site) (*rates, error) {
+	for _, s := range sites {
+		if s.Name != site {
 			continue
 		}
-		for _, health := range site.Health {
+		for _, health := range s.Health {
 			if health.Subsystem == "wan" {
-				return rates{down: health.RxBytesR.Val * 8 / 1e6, up: health.TxBytesR.Val * 8 / 1e6}, nil
+				return &rates{down: health.RxBytesR.Val * 8 / 1e6, up: health.TxBytesR.Val * 8 / 1e6}, nil
 			}
 		}
 	}
-	return rates{}, errors.New("the router gave no WAN data")
+	return nil, errors.New("the router gave no WAN data")
 }
 
 func newBar(c config) (*busylib.Client, error) {
@@ -173,14 +194,17 @@ func setup(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	current, err := routerReader(c)()
+	current, err := apiReader(c)()
+	if err == nil && c.SNMPUser != "" {
+		_, err = snmpReader(c)()
+	}
 	if err != nil {
 		return fmt.Errorf("the router test failed, nothing was saved: %w", err)
 	}
 	fmt.Printf("Router OK: %.2f Mbps down, %.2f Mbps up\n", current.down, current.up)
 	bar, err := newBar(c)
 	if err == nil {
-		err = draw(ctx, bar, &current, nil)
+		err = draw(ctx, bar, current, nil)
 	}
 	if err != nil {
 		return fmt.Errorf("the bar test failed, nothing was saved: %w", err)
@@ -211,6 +235,8 @@ func askConfig(input *bufio.Reader, hidden func() (string, error), saved config)
 	}{
 		{"Router address", &c.Router, false},
 		{"UniFi API key", &c.RouterKey, true},
+		{"SNMP user name, optional", &c.SNMPUser, false},
+		{"SNMP password, optional", &c.SNMPPassword, true},
 		{"BUSY Bar address", &c.Bar, false},
 		{"BUSY Bar access key", &c.BarKey, true},
 	} {
@@ -238,6 +264,9 @@ func askConfig(input *bufio.Reader, hidden func() (string, error), saved config)
 	if c.RouterKey == "" || c.Bar == "" {
 		return c, errors.New("the UniFi API key and the BUSY Bar address are necessary; nothing was saved")
 	}
+	if (c.SNMPUser == "") != (c.SNMPPassword == "") {
+		return c, errors.New("SNMP needs a user name and a password; nothing was saved")
+	}
 	return c, nil
 }
 
@@ -246,13 +275,17 @@ func watch(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	read := routerReader(c)
+	read, interval := rateReader(c)
+	var last *rates
 	for {
 		current, err := read()
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%s  down %8.2f  up %8.2f Mbps\n", time.Now().Format(time.TimeOnly), current.down, current.up)
+		if current != nil && !same(current, last) {
+			fmt.Printf("%s  down %8.2f  up %8.2f Mbps\n", time.Now().Format(time.TimeOnly), current.down, current.up)
+			last = current
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -271,11 +304,12 @@ func run(ctx context.Context, path string) error {
 		return err
 	}
 	log.Print("Started")
-	return loop(ctx, routerReader(c), bar)
+	read, interval := rateReader(c)
+	return loop(ctx, read, interval, bar)
 }
 
 // loop updates the bar until ctx ends, then clears the bar.
-func loop(ctx context.Context, read func() (rates, error), bar *busylib.Client) error {
+func loop(ctx context.Context, read func() (*rates, error), interval time.Duration, bar *busylib.Client) error {
 	failed := map[string]bool{}
 	// report logs a problem one time when it starts and one time when it ends.
 	report := func(name string, err error) {
@@ -288,19 +322,23 @@ func loop(ctx context.Context, read func() (rates, error), bar *busylib.Client) 
 	}
 
 	var history []*rates
+	var drawn time.Time
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		var current *rates
-		value, err := read()
+		current, err := read()
 		report("router", err)
-		if err == nil {
-			current = &value
+		if len(history) == 0 || !same(current, history[len(history)-1]) {
+			history = append(history, current)
+			history = history[max(0, len(history)-graphWidth):]
+			drawn = time.Time{}
 		}
-		history = record(history, current)
-
-		if err := draw(ctx, bar, current, history); ctx.Err() == nil {
-			report("bar", err)
+		if time.Since(drawn) >= redraw {
+			err := draw(ctx, bar, current, history)
+			if ctx.Err() == nil {
+				report("bar", err)
+			}
+			drawn = time.Now()
 		}
 		select {
 		case <-ctx.Done():
@@ -313,14 +351,7 @@ func loop(ctx context.Context, read func() (rates, error), bar *busylib.Client) 
 	}
 }
 
-// record adds a column when the rates change. The router repeats a rate until it has a new one.
-func record(history []*rates, current *rates) []*rates {
-	if len(history) > 0 {
-		last := history[len(history)-1]
-		if last == current || (last != nil && current != nil && *last == *current) {
-			return history
-		}
-	}
-	history = append(history, current)
-	return history[max(0, len(history)-graphWidth):]
+// same reports whether a and b are the same reading. The router repeats a reading until it has a new one.
+func same(a, b *rates) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
 }

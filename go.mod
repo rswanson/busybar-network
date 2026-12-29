@@ -3,6 +3,7 @@ module github.com/rswanson/busybar-network
 go 1.26.0
 
 require (
+	github.com/gosnmp/gosnmp v1.47.0
 	github.com/lxdb/busylib-go v0.3.1
 	github.com/unpoller/unifi/v6 v6.6.7
 	golang.org/x/term v0.49.0
